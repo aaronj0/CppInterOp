@@ -1,7 +1,8 @@
 #include "Utils.h"
 
-#include "CppInterOp/CppInterOp.h"
+#include "../../lib/CppInterOp/InterpreterInfo.h"
 #include "../../lib/CppInterOp/Unwrap.h"
+#include "CppInterOp/CppInterOp.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/PrettyPrinter.h"
@@ -12,6 +13,7 @@
 #include <CppInterOp/CppInterOpTypes.h>
 #include <cstdint>
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/Support/BuryPointer.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -3591,6 +3593,226 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_JitCallAdvanced) {
   EXPECT_TRUE(Cpp::Destruct(object, Decls[1]));
 }
 
+TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_JitCallGetGenericCall) {
+#ifdef __EMSCRIPTEN__
+  GTEST_SKIP() << "Test fails for Emscripten builds";
+#endif
+#if defined(CPPINTEROP_USE_CLING) && defined(_WIN32)
+  GTEST_SKIP() << "Disabled on Cling/Windows.";
+#endif
+  if (TypeParam::isOutOfProcess)
+    GTEST_SKIP() << "Test fails for OOP JIT builds";
+
+  std::vector<Decl*> Decls, DerivedDecls;
+  std::string code = R"(
+    int rawCalls = 0;
+    int rawCall() { return ++rawCalls; }
+    struct RawPair {
+      int a, b;
+      RawPair(int a, int b) : a(a), b(b) {}
+    };
+    int rawMemCtors = 0;
+    struct RawMem {
+      RawMem() { ++rawMemCtors; }
+    };
+    struct RawBase {
+      RawBase(int, int) {}
+    };
+    struct RawDerived : RawBase {
+      RawMem mem;
+      using RawBase::RawBase;
+    };
+    )";
+  GetAllTopLevelDecls(code, Decls, /*filter_implicitGenerated=*/false,
+                      /*interpreter_args=*/{"-include", "new"});
+  Cpp::DeclRef Pair = Cpp::GetNamed("RawPair");
+  Cpp::DeclRef Derived = Cpp::GetNamed("RawDerived");
+  auto* Calls =
+      reinterpret_cast<int*>(Cpp::GetVariableOffset(Cpp::GetNamed("rawCalls")));
+  auto* MemCtors = reinterpret_cast<int*>(
+      Cpp::GetVariableOffset(Cpp::GetNamed("rawMemCtors")));
+  ASSERT_TRUE(Pair && Derived && Calls && MemCtors);
+
+  // A null ret discards the result of a function.
+  Cpp::JitCall Fn =
+      Cpp::MakeFunctionCallable(Cpp::FuncRef{Cpp::GetNamed("rawCall").data});
+  ASSERT_EQ(Fn.getKind(), Cpp::JitCall::kGenericCall);
+  ASSERT_TRUE(Fn.getGenericCall());
+  Fn.getGenericCall()(nullptr, 0, nullptr, nullptr);
+  EXPECT_EQ(*Calls, 1);
+
+  // A constructor allocates for a null self and constructs in a non-null one.
+  Cpp::JitCall Ctor = Cpp::MakeFunctionCallable(FindMethod(Pair, "RawPair", 2));
+  ASSERT_EQ(Ctor.getKind(), Cpp::JitCall::kConstructorCall);
+  Cpp::JitCall::GenericCall RawCtor = Ctor.getGenericCall();
+  ASSERT_TRUE(RawCtor);
+  int one = 1;
+  int two = 2;
+  std::array<void*, 2> args = {(void*)&one, (void*)&two};
+  void* heap = nullptr;
+  RawCtor(nullptr, 2, args.data(), &heap);
+  ASSERT_TRUE(heap);
+  EXPECT_EQ(static_cast<int*>(heap)[1], 2);
+  EXPECT_TRUE(Cpp::Destruct(heap, Pair));
+
+  int buf[2] = {0, 0};
+  ASSERT_EQ(Cpp::SizeOf(Pair), sizeof(buf));
+  void* placed = nullptr;
+  RawCtor(buf, 2, args.data(), &placed);
+  EXPECT_EQ(placed, (void*)buf);
+  EXPECT_EQ(buf[1], 2);
+  int unreported[2] = {0, 0};
+  RawCtor(unreported, 2, args.data(), nullptr);
+  EXPECT_EQ(unreported[1], 2);
+
+  // An inherited constructor constructs the derived class.
+  Decl* Shadow = nullptr;
+  GetAllSubDecls(Cpp::unwrap<Decl>(Derived), DerivedDecls);
+  for (auto* D : DerivedDecls)
+    if (llvm::isa<ConstructorUsingShadowDecl>(D) &&
+        Cpp::GetFunctionNumArgs(D) == 2)
+      Shadow = D;
+  ASSERT_TRUE(Shadow);
+  Cpp::JitCall::GenericCall RawInherited =
+      Cpp::MakeFunctionCallable(Shadow).getGenericCall();
+  ASSERT_TRUE(RawInherited);
+  void* derived = nullptr;
+  RawInherited(nullptr, 2, args.data(), &derived);
+  ASSERT_TRUE(derived);
+  EXPECT_EQ(*MemCtors, 1);
+  EXPECT_TRUE(Cpp::Destruct(derived, Derived));
+
+  // Only functions and constructors expose one.
+  Cpp::JitCall Dtor = Cpp::MakeFunctionCallable(Cpp::GetDestructor(Pair));
+  ASSERT_EQ(Dtor.getKind(), Cpp::JitCall::kDestructorCall);
+  EXPECT_FALSE(Dtor.getGenericCall());
+  EXPECT_FALSE(Cpp::MakeFunctionCallable(nullptr).getGenericCall());
+}
+
+TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_JitCallConstructArray) {
+#ifdef __EMSCRIPTEN__
+  GTEST_SKIP() << "Test fails for Emscripten builds";
+#endif
+  if (TypeParam::isOutOfProcess)
+    GTEST_SKIP() << "Test fails for OOP JIT builds";
+
+  // The array wrapper is built in the interpreter of the JitCall, not in the
+  // active one.
+  auto I = TestFixture::CreateInterpreter({"-include", "new"});
+  ASSERT_TRUE(I);
+  Cpp::Declare("struct ArrOwned { int x = 7; };");
+  Cpp::DeclRef Scope = Cpp::GetNamed("ArrOwned");
+  ASSERT_TRUE(Scope);
+  Cpp::JitCall Ctor =
+      Cpp::MakeFunctionCallable(I, Cpp::GetDefaultConstructor(Scope));
+  Cpp::JitCall Dtor = Cpp::MakeFunctionCallable(I, Cpp::GetDestructor(Scope));
+  ASSERT_TRUE(Ctor && Dtor);
+  ASSERT_TRUE(TestFixture::CreateInterpreter({"-include", "new"}));
+
+  void* arr = nullptr;
+  Ctor.InvokeConstructor(&arr, 3);
+  ASSERT_TRUE(arr);
+  for (int i = 0; i < 3; ++i)
+    EXPECT_EQ(static_cast<int*>(arr)[i], 7);
+  Dtor.InvokeDestructor(arr, 3);
+}
+
+TYPED_TEST(CPPINTEROP_TEST_MODE,
+           FunctionReflection_JitCallConstructArrayRefused) {
+#ifdef __EMSCRIPTEN__
+  GTEST_SKIP() << "Test fails for Emscripten builds";
+#endif
+  if (TypeParam::isOutOfProcess)
+    GTEST_SKIP() << "Test fails for OOP JIT builds";
+
+  // An array needs a default constructor of the class itself. A refused array
+  // constructs nothing and reports a null object.
+  std::vector<Decl*> Decls, DerivedDecls;
+  std::string code = R"(
+    int refusedCtors = 0;
+    struct RefusedPair {
+      int x = 0;
+      RefusedPair() { ++refusedCtors; }
+      RefusedPair(int, int) {}
+    };
+    struct RefusedBase {
+      RefusedBase(int = 0) { ++refusedCtors; }
+    };
+    struct RefusedDerived : RefusedBase {
+      using RefusedBase::RefusedBase;
+    };
+    )";
+  GetAllTopLevelDecls(code, Decls, /*filter_implicitGenerated=*/false,
+                      /*interpreter_args=*/{"-include", "new"});
+  Cpp::DeclRef Pair = Cpp::GetNamed("RefusedPair");
+  Cpp::DeclRef Derived = Cpp::GetNamed("RefusedDerived");
+  auto* Ctors = reinterpret_cast<int*>(
+      Cpp::GetVariableOffset(Cpp::GetNamed("refusedCtors")));
+  ASSERT_TRUE(Pair && Derived && Ctors);
+  Cpp::FuncRef NonDefaultFn = FindMethod(Pair, "RefusedPair", 2);
+  Cpp::JitCall NonDefault = Cpp::MakeFunctionCallable(NonDefaultFn);
+
+  // The shadow of RefusedBase(int = 0) has a default constructor as target,
+  // but constructs a RefusedDerived.
+  Decl* Shadow = nullptr;
+  GetAllSubDecls(Cpp::unwrap<Decl>(Derived), DerivedDecls);
+  for (auto* D : DerivedDecls)
+    if (auto* CUSD = llvm::dyn_cast<ConstructorUsingShadowDecl>(D))
+      if (llvm::cast<CXXConstructorDecl>(CUSD->getTargetDecl())
+              ->isDefaultConstructor())
+        Shadow = D;
+  ASSERT_TRUE(Shadow);
+  Cpp::JitCall Inherited = Cpp::MakeFunctionCallable(Shadow);
+  ASSERT_TRUE(NonDefault && Inherited);
+
+  // Unregister an interpreter without destroying it, so that no registered
+  // interpreter owns its class while the class and the JitCall stay valid.
+  auto I = TestFixture::CreateInterpreter({"-include", "new"});
+  ASSERT_TRUE(I);
+  Cpp::Declare(
+      "int unownedCtors = 0;\n"
+      "struct RefusedUnowned { RefusedUnowned() { ++unownedCtors; } };");
+  auto* UnownedCtors = reinterpret_cast<int*>(
+      Cpp::GetVariableOffset(Cpp::GetNamed("unownedCtors")));
+  Cpp::JitCall Unowned = Cpp::MakeFunctionCallable(
+      I, Cpp::GetDefaultConstructor(Cpp::GetNamed("RefusedUnowned")));
+  ASSERT_TRUE(UnownedCtors && Unowned);
+  Cpp::GetInterpInfo(I)->isOwned = false;
+  ASSERT_TRUE(Cpp::DeleteInterpreter(I));
+  llvm::BuryPointer(I.data);
+
+  int sentinel = 0;
+  void* arr = &sentinel;
+#if !defined(NDEBUG) && GTEST_HAS_DEATH_TEST
+#ifndef _WIN32 // Death tests do not work on Windows
+  // AreArgumentsValid already rejects a non-default constructor, see
+  // FunctionReflection_JitCallDebug.
+  EXPECT_DEATH(
+      { Inherited.InvokeConstructor(&arr, 3); },
+      "Array new through an inherited constructor");
+  EXPECT_DEATH(
+      { Unowned.InvokeConstructor(&arr, 3); },
+      "Array new needs an interpreter that owns the class");
+#endif // _WIN32
+#else
+  int one = 1;
+  std::array<void*, 2> args = {(void*)&one, (void*)&one};
+  NonDefault.InvokeConstructor(&arr, 3, {args.data(), 2});
+  EXPECT_FALSE(arr);
+  arr = &sentinel;
+  Inherited.InvokeConstructor(&arr, 3);
+  EXPECT_FALSE(arr);
+  arr = &sentinel;
+  Unowned.InvokeConstructor(&arr, 3);
+  EXPECT_FALSE(arr);
+  void* arena = Cpp::Allocate(Pair, 3).data;
+  EXPECT_FALSE(Cpp::Construct(Cpp::DeclRef{NonDefaultFn.data}, arena, 3).data);
+  Cpp::Deallocate(Pair, arena, 3);
+  EXPECT_EQ(*Ctors, 0);
+  EXPECT_EQ(*UnownedCtors, 0);
+#endif
+}
+
 #if !defined(NDEBUG) && GTEST_HAS_DEATH_TEST
 #ifndef _WIN32 // Death tests do not work on Windows
 TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_JitCallDebug) {
@@ -3628,9 +3850,7 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_JitCallDebug) {
   // overwriting result. Release the throw-away arena first.
   Cpp::Deallocate(Decls[0], result);
 
-  // Succeeds; with is_arena=nullptr and nary>1 the ctor wrapper picks its
-  // array-new branch and overwrites result with the new[5] pointer. The
-  // matching withFree+nary>1 branch of the dtor wrapper emits delete[].
+  // The array wrapper stores its new[5] pointer in result.
   JC.InvokeConstructor(&result, 5UL);
   Cpp::Destruct(result, Decls[0], /*withFree=*/true, /*count=*/5);
 
@@ -5006,6 +5226,19 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_ConstructArray) {
             "\nConstructor Executed\n\nConstructor Executed\n\nConstructor "
             "Executed\n\nConstructor Executed\n\nConstructor Executed\n");
   output.clear();
+
+  // The array wrapper of a class with a deleted destructor fails to compile.
+  Interp->declare(R"(
+      struct DeletedDtor {
+        DeletedDtor() {}
+        ~DeletedDtor() = delete;
+      };
+      )");
+  Cpp::DeclRef DeletedDtor = Cpp::GetNamed("DeletedDtor");
+  where = Cpp::Allocate(DeletedDtor, 3).data;
+  EXPECT_FALSE(Cpp::Construct(DeletedDtor, where, 3).data);
+  EXPECT_FALSE(Cpp::Construct(DeletedDtor, nullptr, 3).data);
+  Cpp::Deallocate(DeletedDtor, where, 3);
 }
 
 TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_Destruct) {

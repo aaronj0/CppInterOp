@@ -1827,3 +1827,21 @@ def CppInterOpTraceJitCallInvokeReturnImpl : CppInterOpAPI {
     Arg<"void*", "result">
   ];
 }
+
+// Placement and array paths of JitCall::InvokeConstructor, reached through
+// a DispatchRaw slot like the trace hooks above.
+def CppInterOpJitCallInvokeConstructorImpl : CppInterOpAPI {
+  let Doc = [{Constructs \c nary objects of the class of \c JC in the arena that
+\c result points to, or with new if \c is_arena is null, for
+JitCall::InvokeConstructor. Arrays use the default constructor.}];
+  let ReturnType = "void";
+  let Args = [
+    Arg<"const Cpp::JitCall*", "JC">,
+    Arg<"void*", "result">,
+    Arg<"std::size_t", "nary">,
+    Arg<"void**", "args">,
+    Arg<"std::size_t", "nargs">,
+    Arg<"void*", "is_arena">
+  ];
+  let NoCWrapper = true;
+}

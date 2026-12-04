@@ -234,9 +234,8 @@ class JitCall;
 }
 namespace CppInternal {
 namespace DispatchRaw {
-// Trace-hook slot forward decls; the X-macro expansion of
-// CppInterOpAPI.inc re-declares these with identical types. They're
-// here so JitCall::Invoke's inline body below can reference them.
+// Slot forward decls for JitCall's inline bodies below. The X-macro
+// expansion of CppInterOpAPI.inc re-declares these with identical types.
 extern CPPINTEROP_API void (*CppInterOpTraceJitCallInvokeImpl)(
     const Cpp::JitCall* JC, void* result, void** args, std::size_t nargs,
     void* self);
@@ -244,6 +243,9 @@ extern CPPINTEROP_API void (*CppInterOpTraceJitCallInvokeDestructorImpl)(
     const Cpp::JitCall* JC, void* object, unsigned long nary, int withFree);
 extern CPPINTEROP_API void (*CppInterOpTraceJitCallInvokeReturnImpl)(
     const Cpp::JitCall* JC, void* result);
+extern CPPINTEROP_API void (*CppInterOpJitCallInvokeConstructorImpl)(
+    const Cpp::JitCall* JC, void* result, std::size_t nary, void** args,
+    std::size_t nargs, void* is_arena);
 } // namespace DispatchRaw
 } // namespace CppInternal
 
@@ -498,7 +500,7 @@ public:
   enum Kind : char {
     kUnknown = 0,
     kGenericCall,
-    kConstructorCall,
+    kConstructorCall, // A GenericCall with constructor semantics.
     kDestructorCall,
   };
   struct ArgList {
@@ -508,20 +510,16 @@ public:
     ArgList() {}
     ArgList(void** Args, size_t ArgSize) : m_Args(Args), m_ArgSize(ArgSize) {}
   };
-  // FIXME: Figure out how to unify the wrapper signatures.
   // FIXME: Hide these implementation details by moving wrapper generation in
   // this class.
-  // (self, nargs, args, result, nary)
+  // (self, nargs, args, result)
   using GenericCall = void (*)(void*, size_t, void**, void*);
-  // (result, nary, nargs, args, is_arena)
-  using ConstructorCall = void (*)(void*, size_t, size_t, void**, void*);
   // (self, nary, withFree)
   using DestructorCall = void (*)(void*, size_t, int);
 
 private:
   union {
     GenericCall m_GenericCall;
-    ConstructorCall m_ConstructorCall;
     DestructorCall m_DestructorCall;
   };
   Kind m_Kind;
@@ -529,8 +527,6 @@ private:
   JitCall() : m_GenericCall(nullptr), m_Kind(kUnknown), m_FD(nullptr) {}
   JitCall(Kind K, GenericCall C, ConstFuncRef FD)
       : m_GenericCall(C), m_Kind(K), m_FD(FD) {}
-  JitCall(Kind K, ConstructorCall C, ConstFuncRef Ctor)
-      : m_ConstructorCall(C), m_Kind(K), m_FD(Ctor) {}
   JitCall(Kind K, DestructorCall C, ConstFuncRef Dtor)
       : m_DestructorCall(C), m_Kind(K), m_FD(Dtor) {}
 
@@ -543,6 +539,10 @@ private:
                                              unsigned long nary, int withFree);
   friend CPPINTEROP_FRIEND_API void
   CppInterOpTraceJitCallInvokeReturnImpl(const JitCall*, void* result);
+  friend CPPINTEROP_FRIEND_API void
+  CppInterOpJitCallInvokeConstructorImpl(const JitCall*, void* result,
+                                         std::size_t nary, void** args,
+                                         std::size_t nargs, void* is_arena);
 
   /// Checks if the passed arguments are valid for the given function.
   CPPINTEROP_API bool AreArgumentsValid(void* result, ArgList args, void* self,
@@ -553,6 +553,18 @@ public:
   bool isValid() const { return getKind() != kUnknown; }
   bool isInvalid() const { return !isValid(); }
   explicit operator bool() const { return isValid(); }
+
+  /// Returns the wrapper of a function or constructor, nullptr for any other
+  /// kind. It stays valid for the interpreter's lifetime. Unlike CppInterOp
+  /// calls such as MakeFunctionCallable, which callers must serialize, it may
+  /// be called concurrently. A null \c ret discards the result. For a
+  /// constructor, \c self is the storage to construct in, or null to allocate
+  /// with new, and a non-null \c ret receives the object pointer.
+  [[nodiscard]] GenericCall getGenericCall() const {
+    // NOLINTNEXTLINE(*-type-union-access)
+    return m_Kind == kGenericCall || m_Kind == kConstructorCall ? m_GenericCall
+                                                                : nullptr;
+  }
 
   // Specialized for calling void functions.
   void Invoke(ArgList args = {}, void* self = nullptr) const {
@@ -622,7 +634,10 @@ public:
   ///\param[in] result - the memory address at which we construct the object
   ///           (placement new).
   ///\param[in] nary - Use array new if we have to construct an array of
-  ///           objects (nary > 1).
+  ///           objects (nary > 1). The array wrapper is compiled on first
+  ///           use, so such calls must be serialized like CppInterOp calls.
+  ///           An array needs a default constructor of the class itself.
+  ///           Otherwise nothing is constructed and result receives nullptr.
   ///\param[in] args - a pointer to a argument list and argument size.
   ///\param[in] is_arena - a pointer that indicates if placement new is to be
   /// used
@@ -634,7 +649,13 @@ public:
            "Invalid args!");
     if (auto fn = ::CppInternal::DispatchRaw::CppInterOpTraceJitCallInvokeImpl)
       fn(this, result, args.m_Args, args.m_ArgSize, nullptr);
-    m_ConstructorCall(result, nary, args.m_ArgSize, args.m_Args, is_arena);
+    // Placement and arrays go out of line: reading the arena from result
+    // here trips GCC's -Warray-bounds where Invoke passes a smaller result.
+    if (nary > 1 || is_arena)
+      ::CppInternal::DispatchRaw::CppInterOpJitCallInvokeConstructorImpl(
+          this, result, nary, args.m_Args, args.m_ArgSize, is_arena);
+    else
+      m_GenericCall(/*self=*/nullptr, args.m_ArgSize, args.m_Args, result);
     if (auto fn =
             ::CppInternal::DispatchRaw::CppInterOpTraceJitCallInvokeReturnImpl)
       fn(this, result);
