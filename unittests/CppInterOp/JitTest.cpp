@@ -4,6 +4,14 @@
 
 #include "gtest/gtest.h"
 
+#include <cstddef>
+#include <utility>
+#include <vector>
+
+#if defined(__x86_64__) && defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 using namespace TestUtils;
 
 static int printf_jit(const char* format, ...) {
@@ -105,4 +113,51 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, Jit_StreamRedirectJIT) {
 
   EXPECT_STREQ(CapturedStringOut.c_str(), "Hello World\n");
   EXPECT_STREQ(CapturedStringErr.c_str(), "Hello Err\n");
+}
+
+// The .eh_frame of every module with exceptions refers to the first module's
+// DW.ref.__gxx_personality_v0 through a 32-bit PC-relative fixup. Move new
+// mappings more than 2 GiB away before the second module.
+TYPED_TEST(CPPINTEROP_TEST_MODE, Jit_ExceptionsAfterDistantMapping) {
+#if !defined(__x86_64__) || !defined(__linux__)
+  GTEST_SKIP() << "the 32-bit fixup is specific to x86_64 ELF";
+#else
+#ifdef CPPINTEROP_USE_CLING
+  GTEST_SKIP() << "cling sets up its own JIT memory manager";
+#endif
+  if (TypeParam::isOutOfProcess)
+    GTEST_SKIP() << "the mappings are in this process, not in the executor";
+
+  ASSERT_TRUE(TestFixture::CreateInterpreter());
+  ASSERT_EQ(0, Cpp::Process(R"(
+    int f1() { try { throw 1; } catch (int i) { return i; } }
+    int r1 = f1();
+  )"));
+
+  std::vector<std::pair<void*, size_t>> Maps;
+  auto Reserve = [&Maps](size_t Size) {
+    void* P = mmap(nullptr, Size, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (P != MAP_FAILED)
+      Maps.emplace_back(P, Size);
+    return P;
+  };
+  void* Gap = Reserve(size_t(3) << 30);
+  if (Gap == MAP_FAILED)
+    GTEST_SKIP() << "cannot reserve 3 GiB of address space";
+  // Fill the holes above the gap.
+  void* Page = nullptr;
+  do
+    Page = Reserve(4096);
+  while (Page != MAP_FAILED && Page > Gap);
+
+  EXPECT_EQ(0, Cpp::Process(R"(
+    int f2() { try { throw 2; } catch (int i) { return i; } }
+    int r2 = f2();
+  )"));
+  EXPECT_EQ(2, Cpp::Evaluate("r2").unbox<int>());
+
+  for (auto [P, Size] : Maps)
+    munmap(P, Size);
+#endif
 }

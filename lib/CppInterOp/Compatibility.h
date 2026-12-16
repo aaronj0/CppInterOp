@@ -234,6 +234,17 @@ inline void codeComplete(std::vector<std::string>& Results,
 #include "llvm/Support/Path.h"
 #endif
 
+#if CLANG_VERSION_MAJOR < 24 && defined(__x86_64__) && defined(__ELF__)
+#define CPPINTEROP_WORKAROUND_JIT_SLAB 1
+#include "llvm/ExecutionEngine/Orc/Debugging/DebuggerSupport.h"
+#include "llvm/ExecutionEngine/Orc/MapperJITLinkMemoryManager.h"
+#include "llvm/ExecutionEngine/Orc/MemoryMapper.h"
+#include "llvm/ExecutionEngine/Orc/SelfExecutorProcessControl.h"
+#include "llvm/Support/Memory.h"
+#else
+#define CPPINTEROP_WORKAROUND_JIT_SLAB 0
+#endif
+
 #if LLVM_VERSION_MAJOR > 21 && !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -425,6 +436,83 @@ inline bool configureBundledOOPRuntime(clang::IncrementalExecutorBuilder& B) {
 }
 #endif // LLVM_VERSION_MAJOR > 21
 
+// ===========================================================================
+// Workaround for out-of-range relocations between modules (in-process JIT).
+//
+// ORC's default memory manager maps each module on its own. On x86_64 ELF the
+// .eh_frame of every module with exceptions refers to the first module's
+// DW.ref.__gxx_personality_v0 through a 32-bit PC-relative fixup. A module
+// mapped more than 2 GiB away fails to link with "out of range of Delta32
+// fixup".
+//
+// Mitigation: allocate all modules from one 1 GiB slab. No memory is touched up
+// front. A session that outgrows the slab gets a second one, which can be out
+// of range again. CUDA sessions keep clang's default, because createWithCUDA
+// takes no JIT builder.
+//
+// DEPRECATION: exists only for clang < 24. LLVM 24 has a colocating slab
+// allocator (llvm/llvm-project#207970), which clang-repl has to opt into.
+// Delete the workaround and its guarded call sites once clang-23 support is
+// dropped from CppInterOp.
+// ===========================================================================
+#if CPPINTEROP_WORKAROUND_JIT_SLAB
+/// Create clang's default in-process JIT builder for \p TT with a slab
+/// allocator. Returns null if the process cannot reserve the slab, for example
+/// under an address space limit. The caller then keeps clang's default.
+inline std::unique_ptr<llvm::orc::LLJITBuilder>
+createSlabJITBuilder(const llvm::Triple& TT) {
+  using namespace llvm::orc;
+  constexpr size_t SlabSize = size_t(1) << 30;
+
+  std::error_code EC;
+  llvm::sys::OwningMemoryBlock Probe(llvm::sys::Memory::allocateMappedMemory(
+      SlabSize, nullptr,
+      llvm::sys::Memory::MF_READ | llvm::sys::Memory::MF_WRITE, EC));
+  if (EC)
+    return nullptr;
+
+  auto JTMB = TT.getTriple() == llvm::sys::getProcessTriple()
+                  ? JITTargetMachineBuilder::detectHost()
+                  : JITTargetMachineBuilder(TT);
+  if (!JTMB) {
+    llvm::consumeError(JTMB.takeError());
+    return nullptr;
+  }
+
+  auto JB = std::make_unique<LLJITBuilder>();
+  JB->setJITTargetMachineBuilder(std::move(*JTMB));
+  JB->setPrePlatformSetup([](LLJIT& J) {
+    llvm::consumeError(enableDebuggerSupport(J));
+    return llvm::Error::success();
+  });
+
+  auto CreateMemMgr = [] {
+    return MapperJITLinkMemoryManager::CreateWithMapper<InProcessMemoryMapper>(
+        SlabSize);
+  };
+#if LLVM_VERSION_MAJOR > 22
+  JB->setMemoryManagerCreator(
+      [CreateMemMgr](ExecutionSession&) { return CreateMemMgr(); });
+#else
+  auto MemMgr = CreateMemMgr();
+  if (!MemMgr) {
+    llvm::consumeError(MemMgr.takeError());
+    return nullptr;
+  }
+  auto EPC = SelfExecutorProcessControl::Create(/*SSP=*/nullptr, /*D=*/nullptr,
+                                                std::move(*MemMgr));
+  if (!EPC) {
+    llvm::consumeError(EPC.takeError());
+    return nullptr;
+  }
+  JB->setExecutorProcessControl(std::move(*EPC));
+  // Supplying an EPC turns this on, which clones every module.
+  JB->setSupportConcurrentCompilation(false);
+#endif
+  return JB;
+}
+#endif // CPPINTEROP_WORKAROUND_JIT_SLAB
+
 /// \param[out] DeviceCIOut the device-side CompilerInstance under --cuda,
 /// null otherwise. The returned interpreter owns it.
 inline std::unique_ptr<clang::Interpreter>
@@ -529,12 +617,29 @@ createClangInterpreter(std::vector<const char*>& args, int stdin_fd = -1,
       setvbuf(fdopen(stderr_fd, "w+"), nullptr, _IONBF, 0);
     };
   }
+  std::unique_ptr<clang::IncrementalExecutorBuilder> ExecutorConfig =
+      std::move(OutOfProcessConfig);
+#if CPPINTEROP_WORKAROUND_JIT_SLAB
+  if (!outOfProcess && !CudaEnabled) {
+    ExecutorConfig = std::make_unique<clang::IncrementalExecutorBuilder>();
+    ExecutorConfig->JITBuilder =
+        createSlabJITBuilder((*ciOrErr)->getTarget().getTriple());
+  }
+#endif
   auto innerOrErr =
       CudaEnabled ? clang::Interpreter::createWithCUDA(std::move(*ciOrErr),
                                                        std::move(DeviceCI))
-                  : clang::Interpreter::create(
-                        std::move(*ciOrErr),
-                        outOfProcess ? std::move(OutOfProcessConfig) : nullptr);
+                  : clang::Interpreter::create(std::move(*ciOrErr),
+                                               std::move(ExecutorConfig));
+#elif CPPINTEROP_WORKAROUND_JIT_SLAB
+  std::unique_ptr<llvm::orc::LLJITBuilder> JITBuilder;
+  if (!CudaEnabled)
+    JITBuilder = createSlabJITBuilder((*ciOrErr)->getTarget().getTriple());
+  auto innerOrErr =
+      CudaEnabled ? clang::Interpreter::createWithCUDA(std::move(*ciOrErr),
+                                                       std::move(DeviceCI))
+                  : clang::Interpreter::create(std::move(*ciOrErr),
+                                               std::move(JITBuilder));
 #else
   auto innerOrErr =
       CudaEnabled ? clang::Interpreter::createWithCUDA(std::move(*ciOrErr),
