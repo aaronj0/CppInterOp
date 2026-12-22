@@ -4433,12 +4433,14 @@ inline void indent(std::ostringstream& buf, int indent_level) {
     buf << kIndentString;
 }
 
+// Without access control: the caller chose the callee, and the wrapper
+// spells types that a call need not name, such as a private member class
+// that a public function returns.
 void* compile_wrapper(compat::Interpreter& I, const std::string& wrapper_name,
-                      const std::string& wrapper,
-                      bool withAccessControl = true) {
+                      const std::string& wrapper) {
   LLVM_DEBUG(dbgs() << "Compiling '" << wrapper_name << "'\n");
   return I.compileFunction(wrapper_name, wrapper, false /*ifUnique*/,
-                           withAccessControl);
+                           /*withAccessControl=*/false);
 }
 
 void get_type_as_string(QualType QT, std::string& type_name, ASTContext& C,
@@ -5381,8 +5383,7 @@ int get_wrapper_code(compat::Interpreter& I, const FunctionDecl* FD,
 }
 
 JitCall::GenericCall make_wrapper(compat::Interpreter& I,
-                                  const FunctionDecl* FD,
-                                  bool relaxAccessControl = false) {
+                                  const FunctionDecl* FD) {
   auto& WrapperStore = getInterpInfo(&I).WrapperStore;
 
   auto R = WrapperStore.find(FD);
@@ -5416,18 +5417,7 @@ JitCall::GenericCall make_wrapper(compat::Interpreter& I,
   //
   //   Compile the wrapper code.
   //
-  bool withAccessControl = true;
-  // We should be able to call private default constructors.
-  if (auto Ctor = dyn_cast<CXXConstructorDecl>(FD))
-    withAccessControl = !Ctor->isDefaultConstructor();
-  // Members introduced into a derived class with a public using-declaration
-  // are reachable through the derived class, but the generated wrapper still
-  // calls the target through its original (e.g. protected) qualified name.
-  // Disable access control for this specific case so the wrapper compiles.
-  if (relaxAccessControl)
-    withAccessControl = false;
-  void* wrapper =
-      compile_wrapper(I, wrapper_name, wrapper_code, withAccessControl);
+  void* wrapper = compile_wrapper(I, wrapper_name, wrapper_code);
   if (wrapper) {
     WrapperStore.insert(std::make_pair(FD, wrapper));
   } else {
@@ -5615,8 +5605,7 @@ static JitCall::DestructorCall make_dtor_wrapper(compat::Interpreter& interp,
   //
   //   Compile the wrapper code.
   //
-  void* F = compile_wrapper(interp, wrapper_name, wrapper,
-                            /*withAccessControl=*/false);
+  void* F = compile_wrapper(interp, wrapper_name, wrapper);
   if (F) {
     DtorWrapperStore.insert(std::make_pair(D, F));
   } else {
@@ -5664,10 +5653,6 @@ CPPINTEROP_API JitCall MakeFunctionCallable(InterpRef I, ConstFuncRef func) {
   if (!I || !InputD)
     return INTEROP_RETURN(JitCall{});
 
-  // If the caller passed a using-shadow, unwrap to the target function but
-  // remember the fact: the generated wrapper still references the target's
-  // original (e.g. protected) name, so it needs access control relaxed.
-  const bool isUsingShadow = isa<UsingShadowDecl>(InputD);
   const auto* D = UnwrapUsingShadowToFunction(InputD);
 
   auto* interp = unwrap<compat::Interpreter>(I);
@@ -5693,7 +5678,7 @@ CPPINTEROP_API JitCall MakeFunctionCallable(InterpRef I, ConstFuncRef func) {
           SourceLocation(), const_cast<CXXConstructorDecl*>(Ctor),
           const_cast<ConstructorUsingShadowDecl*>(CUSD));
     }
-    if (auto Wrapper = make_wrapper(*interp, WrapFD, isUsingShadow))
+    if (auto Wrapper = make_wrapper(*interp, WrapFD))
       return INTEROP_RETURN(
           makeJitCall(JitCall::kConstructorCall, Wrapper, Ctor, WrapFD));
     // FIXME: else error we failed to compile the wrapper.
@@ -5705,7 +5690,7 @@ CPPINTEROP_API JitCall MakeFunctionCallable(InterpRef I, ConstFuncRef func) {
   if (!FD)
     return INTEROP_RETURN(JitCall{});
 
-  if (auto Wrapper = make_wrapper(*interp, FD, isUsingShadow)) {
+  if (auto Wrapper = make_wrapper(*interp, FD)) {
     return INTEROP_RETURN(makeJitCall(JitCall::kGenericCall, Wrapper, FD));
   }
   // FIXME: else error we failed to compile the wrapper.

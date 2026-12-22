@@ -375,6 +375,37 @@ TYPED_TEST(CPPINTEROP_TEST_MODE,
   EXPECT_EQ(*Dtors, 2);
 }
 
+TYPED_TEST(CPPINTEROP_TEST_MODE,
+           FunctionReflection_MakeFunctionCallable_PrivateReturnType) {
+#ifdef EMSCRIPTEN
+  GTEST_SKIP() << "Test fails for Emscripten builds";
+#endif
+  if (TypeParam::isOutOfProcess)
+    GTEST_SKIP() << "Test fails for OOP JIT builds";
+
+  std::vector<Decl*> Decls;
+  std::string code = R"(
+    class Holder {
+      struct Value { int v; };
+    public:
+      Value get() { return Value{42}; }
+    };
+    )";
+  GetAllTopLevelDecls(code, Decls, /*filter_implicitGenerated=*/false,
+                      /*interpreter_args=*/{"-include", "new"});
+
+  Cpp::JitCall Call = Cpp::MakeFunctionCallable(
+      Cpp::ConstFuncRef{Cpp::GetNamed("get", Decls[0]).data});
+  ASSERT_EQ(Call.getKind(), Cpp::JitCall::kGenericCall);
+
+  Cpp::ObjectRef object = Cpp::Construct(Decls[0]);
+  ASSERT_TRUE(object);
+  int result = 0;
+  Call.Invoke(&result, {}, object.data);
+  EXPECT_EQ(result, 42);
+  Cpp::Destruct(object, Decls[0]);
+}
+
 // A using-promoted method still belongs to its declaring base class. When that
 // base sits at a non-zero offset inside the derived object (multiple
 // inheritance), callers adjust `this` with
