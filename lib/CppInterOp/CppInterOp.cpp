@@ -1574,8 +1574,24 @@ bool IsSubclass(ConstDeclRef derived, ConstDeclRef base) {
 
   const auto* Derived = cast<CXXRecordDecl>(derived_D);
   const auto* Base = cast<CXXRecordDecl>(base_D);
-  return INTEROP_RETURN(
-      IsTypeDerivedFrom(GetTypeFromScope(Derived), GetTypeFromScope(Base)));
+  if (!IsTypeDerivedFrom(GetTypeFromScope(Derived), GetTypeFromScope(Base)))
+    return INTEROP_RETURN(false);
+
+  // Access is ignored, except between specializations of one template.
+  // MSVC's std::tuple<T, Ts...> derives privately from std::tuple<Ts...>,
+  // and a tuple passed as its own tail reads the wrong elements.
+  const auto* DerivedSpec = dyn_cast<ClassTemplateSpecializationDecl>(Derived);
+  const auto* BaseSpec = dyn_cast<ClassTemplateSpecializationDecl>(Base);
+  if (!DerivedSpec || !BaseSpec ||
+      DerivedSpec->getSpecializedTemplate()->getCanonicalDecl() !=
+          BaseSpec->getSpecializedTemplate()->getCanonicalDecl())
+    return INTEROP_RETURN(true);
+
+  CXXBasePaths Paths(/*FindAmbiguities=*/true, /*RecordPaths=*/true,
+                     /*DetectVirtual=*/false);
+  Derived->isDerivedFrom(Base, Paths);
+  return INTEROP_RETURN(llvm::any_of(
+      Paths, [](const CXXBasePath& Path) { return Path.Access == AS_public; }));
 }
 
 // Copied from VTableBuilder.cpp

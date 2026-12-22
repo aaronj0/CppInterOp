@@ -1482,6 +1482,39 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, ScopeReflection_IsSubclass) {
   EXPECT_FALSE(Cpp::IsSubclass(Decls[4], nullptr));
 }
 
+TYPED_TEST(CPPINTEROP_TEST_MODE, ScopeReflection_IsSubclassSameTemplate) {
+  std::vector<Decl*> Decls;
+  std::string code = R"(
+    struct PrivBase {};
+    struct PrivDerived : private PrivBase {};
+
+    template <typename... Ts> struct PrivTup;
+    template <> struct PrivTup<> {};
+    template <typename H, typename... Ts>
+    struct PrivTup<H, Ts...> : private PrivTup<Ts...> { H head; };
+
+    template <typename... Ts> struct PubTup;
+    template <> struct PubTup<> {};
+    template <typename H, typename... Ts>
+    struct PubTup<H, Ts...> : public PubTup<Ts...> { H head; };
+
+    PrivTup<double, int> priv2;
+    PrivTup<int> priv1;
+    PubTup<double, int> pub2;
+    PubTup<int> pub1;
+  )";
+  GetAllTopLevelDecls(code, Decls);
+
+  auto scope_of = [](const char* var) {
+    return Cpp::GetScopeFromType(Cpp::GetVariableType(Cpp::GetNamed(var)));
+  };
+  EXPECT_TRUE(
+      Cpp::IsSubclass(Cpp::GetNamed("PrivDerived"), Cpp::GetNamed("PrivBase")));
+  EXPECT_TRUE(Cpp::IsSubclass(scope_of("pub2"), scope_of("pub1")));
+  EXPECT_FALSE(Cpp::IsSubclass(scope_of("priv2"), scope_of("priv1")));
+  EXPECT_TRUE(Cpp::IsSubclass(scope_of("priv2"), scope_of("priv2")));
+}
+
 TYPED_TEST(CPPINTEROP_TEST_MODE, ScopeReflection_GetBaseClassOffset) {
   std::vector<Decl *> Decls;
 #define Stringify(s) Stringifyx(s)
