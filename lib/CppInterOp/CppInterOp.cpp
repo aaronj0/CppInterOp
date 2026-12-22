@@ -1115,6 +1115,18 @@ static std::string GetCompleteNameImpl(ConstDeclRef DRef, bool qualified) {
 
     if (const auto* TD = llvm::dyn_cast<TagDecl>(ND)) {
       std::string type_name;
+      if (!qualified && TD->getIdentifier()) {
+        // Only the tag's own name is unqualified. Its template arguments are
+        // fully qualified rather than as written, without defaulted ones.
+        Policy.SuppressScope = false;
+        Policy.FullyQualifiedName = true;
+        Policy.Suppress_Elab = true;
+        Policy.SuppressDefaultTemplateArgs = true;
+        llvm::raw_string_ostream name_stream(type_name);
+        TD->getNameForDiagnostic(name_stream, Policy, /*Qualified=*/false);
+        name_stream.flush();
+        return type_name;
+      }
       QualType QT = compat::GetTypeFromDecl(TD);
       QT.getAsStringInternal(type_name, Policy);
       return type_name;

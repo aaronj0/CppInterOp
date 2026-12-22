@@ -746,6 +746,25 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, ScopeReflection_GetCompleteName) {
   EXPECT_EQ(Cpp::GetCompleteName(fn), "fn<int, double>");
 }
 
+TYPED_TEST(CPPINTEROP_TEST_MODE, ScopeReflection_GetCompleteNameQualifiedArgs) {
+  std::vector<Decl*> Decls;
+  std::string code = R"(
+    namespace NS { struct S {}; struct R {}; }
+    template <typename T, typename U = int> struct Tpl {};
+    Tpl<NS::S> t;
+    using namespace NS;
+    template struct Tpl<R>;
+    Tpl<R> r;
+  )";
+  GetAllTopLevelDecls(code, Decls);
+  EXPECT_EQ(Cpp::GetCompleteName(Cpp::GetScopeFromType(
+                Cpp::GetVariableType(Cpp::GetNamed("t")))),
+            "Tpl<NS::S>");
+  EXPECT_EQ(Cpp::GetCompleteName(Cpp::GetScopeFromType(
+                Cpp::GetVariableType(Cpp::GetNamed("r")))),
+            "Tpl<NS::R>");
+}
+
 TYPED_TEST(CPPINTEROP_TEST_MODE, ScopeReflection_GetQualifiedName) {
   std::vector<Decl*> Decls;
   std::string code = R"(namespace N {
