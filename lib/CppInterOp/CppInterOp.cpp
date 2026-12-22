@@ -72,6 +72,7 @@
 #include "clang/Basic/Version.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Interpreter/Interpreter.h"
+#include "clang/Lex/Preprocessor.h"
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Overload.h"
 #include "clang/Sema/Ownership.h"
@@ -1410,6 +1411,63 @@ clang::NamedDecl* LookupUnqualified(clang::Sema& S,
 }
 } // namespace
 
+// The type Name spells as if written inside DC, parsed by clang's parser the
+// way it parses the types in API notes. Null if Name is not a valid type.
+static QualType ParseTypeName(Sema& S, llvm::StringRef Name, DeclContext* DC) {
+  SyntheticScopeChain Chain(S, DC);
+  // Sema's errors become silent substitution failures, which drops access
+  // errors as lookups ignore access, and typo correction stays off.
+  Sema::TentativeAnalysisScope Tentative(S);
+  clangSilent Silence(S.getDiagnostics());
+  bool HadError = S.getDiagnostics().hasErrorOccurred();
+  clang::DiagnosticErrorTrap Trap(S.getDiagnostics());
+  TypeResult R =
+      S.ParseTypeFromStringCallback(Name, "<GetNamed>", SourceLocation());
+  // The parser leaves the tokens it entered on the lexer stack until it lexes
+  // again, where the next input would find them.
+  S.getPreprocessor().RemoveTopOfLexerStack();
+  if (Trap.hasErrorOccurred()) {
+    // The parser's own errors still count, and would fail the next input.
+    if (!HadError)
+      S.getDiagnostics().Reset(/*soft=*/true);
+    return QualType();
+  }
+  return R.isUsable() ? Sema::GetTypeFromParser(R.get()) : QualType();
+}
+
+// GetNamed for a name with "::" or a template-id. clang's parser resolves the
+// name up to its last template-id as a type. Each component after it is
+// looked up by GetNamed in the previous one.
+static Decl* GetNamedQualified(Sema& S, llvm::StringRef Name,
+                               DeclContext* Within) {
+  Decl* Scope = Within ? Decl::castFromDeclContext(Within) : nullptr;
+  size_t TemplateIdEnd = Name.rfind('>');
+  if (TemplateIdEnd != llvm::StringRef::npos) {
+    // The parser would also search the scopes enclosing Within, so the first
+    // component must be found in Within itself.
+    llvm::StringRef First =
+        Name.take_while([](char C) { return isAsciiIdentifierContinue(C); });
+    if (Scope && !First.empty() && !GetNamed(First.str(), Scope))
+      return nullptr;
+    QualType T = ParseTypeName(S, Name.take_front(TemplateIdEnd + 1), Within);
+    Scope = T.isNull() ? nullptr : T->getAsTagDecl();
+    Name = Name.drop_front(TemplateIdEnd + 1).ltrim();
+    if (!Scope || !(Name.empty() || Name.consume_front("::")))
+      return nullptr;
+  } else if (Name.consume_front("::")) {
+    Scope = nullptr;
+  }
+  llvm::SmallVector<llvm::StringRef, 4> Parts;
+  if (!Name.empty())
+    Name.split(Parts, "::");
+  for (llvm::StringRef Part : Parts) {
+    Scope = unwrap<Decl>(GetNamed(Part.trim().str(), Scope));
+    if (!Scope)
+      return nullptr;
+  }
+  return Scope ? Scope->getCanonicalDecl() : nullptr;
+}
+
 DeclRef GetNamed(const std::string& name, ConstDeclRef parent /*= nullptr*/) {
   INTEROP_TRACE(name, parent);
   clang::DeclContext* Within = nullptr;
@@ -1421,6 +1479,9 @@ DeclRef GetNamed(const std::string& name, ConstDeclRef parent /*= nullptr*/) {
       return INTEROP_RETURN(nullptr);
   }
   compat::SynthesizingCodeRAII RAII(&getInterp());
+  if (name.find("::") != std::string::npos ||
+      name.find('>') != std::string::npos)
+    return INTEROP_RETURN(GetNamedQualified(getSema(), name, Within));
   if (Within)
     Within->getPrimaryContext()->buildLookup();
 
